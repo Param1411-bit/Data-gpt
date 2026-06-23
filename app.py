@@ -1070,7 +1070,7 @@ def build_eda_charts(df: pd.DataFrame) -> list:
         corr2 = df[num_cols].corr(numeric_only=True).abs()
         #np.fill_diagonal(corr2.values, 0)
         off_diag2 = ~np.eye(corr2.shape[0], dtype=bool)
-        stacked2 = corr2.stack().dropna()
+        stacked2 = corr2.where(off_diag2).stack().dropna()
         if not stacked2.empty:
             pair  = stacked2.idxmax()
             c1, c2 = pair[0], pair[1]
