@@ -1,6 +1,7 @@
 import io
 import json
 import traceback
+import warnings as _warnings
 from datetime import datetime
 from typing import Optional
 
@@ -79,13 +80,13 @@ html, body, [data-testid="stAppViewContainer"] {
             letter-spacing:2px; text-transform:uppercase; margin-bottom:0.3rem; }
 .rat b { color:var(--text); font-weight:500; }
 
-/* ── dataset info card (new — matches Session 28 "write a summary") ── */
+/* ── dataset info card ── */
 .dinfo { background:var(--surf2); border:1px solid var(--border); border-radius:6px;
          padding:1rem 1.2rem; margin:0.6rem 0; font-size:0.82rem; line-height:1.7; }
 .dinfo .lbl { font-family:var(--mono); font-size:0.58rem; color:var(--blue);
               letter-spacing:2px; text-transform:uppercase; margin-bottom:0.35rem; }
 
-/* ── quality dimension badges (Session 28) ── */
+/* ── quality dimension badges ── */
 .qdim { display:inline-block; font-family:var(--mono); font-size:0.68rem;
         padding:3px 9px; border-radius:3px; margin:3px 3px 3px 0; font-weight:600; }
 .qd-completeness { background:#1a2a40; color:#5ba4f5; border:1px solid #2d5fa0; }
@@ -178,6 +179,22 @@ hr   { border-color:var(--border) !important; margin:1.1rem 0 !important; }
 
 
 # ─────────────────────────────────────────────────────────────────────────────
+# CONSTANTS
+# ─────────────────────────────────────────────────────────────────────────────
+# Single source of truth for the cleaning-step icons (used in Stage 02 + 03).
+STEP_ICONS = {
+    "to_datetime":     ("🔄", "Convert → datetime"),
+    "to_numeric":      ("🔄", "Convert → numeric"),
+    "to_category":     ("🔄", "Convert → category"),
+    "drop_duplicates": ("🗑",  "Remove duplicates"),
+    "drop_col":        ("❌", "Drop column"),
+    "fill_median":     ("🩹", "Impute with median"),
+    "fill_mode":       ("🩹", "Impute with mode"),
+    "range_flag":      ("⚠",  "Range violation — manual review"),
+}
+
+
+# ─────────────────────────────────────────────────────────────────────────────
 # SESSION STATE
 # ─────────────────────────────────────────────────────────────────────────────
 def init_state():
@@ -186,12 +203,12 @@ def init_state():
         "df_original":   None,   # raw frame — never modified
         "df_clean":      None,   # cleaned frame — used everywhere downstream
         "filename":      "",     # uploaded filename for display
-        "questions":     [],     # scope questions (Framework 1)
+        "questions":     [],     # scope questions
         "cleaning_log":  [],     # list[str] of applied steps
         "suggestions":   [],     # list[dict] from assess_data()
         "assessment":    {},     # full assessment dict
         "conclusions":   "",     # AI-generated conclusions text
-        "stress_test":   "",     # Framework 3 stress-test output
+        "stress_test":   "",     # stress-test output
         "case_report":   "",     # final markdown report
         "chat_history":  [],     # EDA chat messages
         "stage":         "01 · Define Scope",
@@ -266,13 +283,11 @@ def call_llm(
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# PLOTLY BASE LAYOUT  ← BUG FIX: xaxis/yaxis removed from PBASE
+# PLOTLY BASE LAYOUT
 # ─────────────────────────────────────────────────────────────────────────────
-# Root cause of the TypeError: when px/go already set xaxis/yaxis on the figure
-# and PBASE also contained xaxis/yaxis, update_layout() got duplicate kwargs.
-# Fix: PBASE contains only paper/plot/font/margin.
-# GRID is a separate dict merged per-chart where needed.
-
+# PBASE holds only paper/plot/font/margin so update_layout() never receives
+# duplicate xaxis/yaxis kwargs when px/go already set them. GRID is merged
+# per-chart where axis styling is needed.
 PBASE = dict(
     paper_bgcolor="#161b27",
     plot_bgcolor="#161b27",
@@ -284,17 +299,7 @@ GRID = dict(gridcolor="#262d3d", linecolor="#262d3d", zerolinecolor="#262d3d")
 
 def _layout(fig: go.Figure, title: str, xt: str = "", yt: str = "",
             extra_x: dict = None, extra_y: dict = None):
-    """
-    Apply consistent dark theme to any Plotly figure without duplicate-kwarg errors.
-
-    Args:
-        fig:     The figure to update.
-        title:   Chart title text.
-        xt:      x-axis label.
-        yt:      y-axis label.
-        extra_x: Additional x-axis kwargs (merged with GRID).
-        extra_y: Additional y-axis kwargs (merged with GRID).
-    """
+    """Apply consistent dark theme to any Plotly figure without duplicate-kwarg errors."""
     xd = {**GRID, **(extra_x or {})}
     yd = {**GRID, **(extra_y or {})}
     if xt:
@@ -316,7 +321,7 @@ with st.sidebar:
     st.markdown("""
     <div class='wm'>
       <div class='wm-title'>Data<span>GPT</span></div>
-      <div class='wm-sub'>AI Data Analyst · Data -gpt</div>
+      <div class='wm-sub'>AI Data Analyst</div>
     </div>""", unsafe_allow_html=True)
 
     st.markdown(
@@ -324,7 +329,6 @@ with st.sidebar:
         "letter-spacing:2px;text-transform:uppercase;margin-bottom:0.35rem;'>GROQ</p>",
         unsafe_allow_html=True,
     )
-    # FIX: label must be non-empty; use label_visibility to hide it visually
     api_key = st.text_input(
         "Groq API Key", type="password", placeholder="gsk_...",
         help="Free at console.groq.com", label_visibility="collapsed",
@@ -357,7 +361,6 @@ with st.sidebar:
         "05 · Conclusions",
         "06 · Report",
     ]
-    # FIX: label must be non-empty string (Streamlit ≥1.35 will raise on "")
     stage = st.radio(
         "Workflow Stage", STAGES,
         index=STAGES.index(st.session_state["stage"]),
@@ -388,11 +391,6 @@ with st.sidebar:
             unsafe_allow_html=True,
         )
 
-    st.markdown("""
-    <div style='position:absolute;bottom:1rem;left:0;right:0;text-align:center;
-                font-family:var(--mono);font-size:0.58rem;color:var(--dimmer);letter-spacing:1px;'>
-    </div>""", unsafe_allow_html=True)
-
 
 # ─────────────────────────────────────────────────────────────────────────────
 # SHARED RENDER HELPERS
@@ -421,10 +419,7 @@ def insight_block(text: str, label: str = "DataGPT Analysis", color: str = "blue
 
 
 def chart_rationale(why_this: str, alternatives: str, question: str):
-    """
-    Render analytical justification beneath every chart.
-    This is the core educational differentiator — maps to Framework 2 (Execution Chain).
-    """
+    """Render analytical justification beneath every chart."""
     st.markdown(f"""
     <div class='rat'>
       <div class='lbl'>Chart Rationale — Why This Chart?</div>
@@ -435,7 +430,7 @@ def chart_rationale(why_this: str, alternatives: str, question: str):
 
 
 def quality_badge(dim: str, text: str):
-    """Render a Session-28 data-quality-dimension badge."""
+    """Render a data-quality-dimension badge."""
     cls_map = {
         "Completeness": "qd-completeness",
         "Validity":     "qd-validity",
@@ -451,10 +446,7 @@ def quality_badge(dim: str, text: str):
 
 
 def stat_cards(items: list):
-    """
-    Render a row of metric stat cards.
-    Each item: dict with keys val(str), lbl(str), cls(""/"ok"/"warn"/"bad").
-    """
+    """Render a row of metric stat cards."""
     cols = st.columns(len(items))
     for col, item in zip(cols, items):
         col.markdown(f"""
@@ -468,11 +460,110 @@ def pf(fig: go.Figure):
     """
     Render a Plotly figure full-width.
 
-    Uses width='stretch' (Streamlit 1.35+) which is the API-stable replacement
-    for the deprecated use_container_width=True parameter.
-    Passing use_container_width triggers a console warning every render cycle.
+    width='stretch' is the modern Streamlit API (>= ~1.4x) replacing the
+    deprecated use_container_width=True. If you run an older Streamlit and hit
+    a TypeError here, swap to use_container_width=True.
     """
     st.plotly_chart(fig, width="stretch")
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# DATE PARSING  (column-level convention detection — no silent guessing)
+# ─────────────────────────────────────────────────────────────────────────────
+
+def _detect_date_convention(series: pd.Series) -> Optional[str]:
+    """
+    Decide day-first vs month-first at the COLUMN level so the whole column is
+    parsed consistently — instead of letting each value match the first format
+    that happens to succeed (which silently mis-parses ambiguous US dates).
+
+    Logic:
+      - A value position that ever exceeds 12 cannot be a month.
+      - If the first slot exceeds 12 anywhere → first slot is the day → 'dmy'.
+      - If the second slot exceeds 12 anywhere → second slot is the day → 'mdy'.
+      - If both happen → contradictory → ambiguous (None).
+      - If neither happens (every value <= 12/12) → undeterminable (None).
+
+    Returns: 'dmy', 'mdy', or None.
+    """
+    parts = (
+        series.dropna().astype(str).str.strip()
+        .str.extract(r"^(\d{1,2})[-/](\d{1,2})[-/]\d{2,4}")
+        .dropna()
+    )
+    if parts.empty:
+        return None
+    first = pd.to_numeric(parts[0], errors="coerce")
+    second = pd.to_numeric(parts[1], errors="coerce")
+    first_gt12 = bool((first > 12).any())
+    second_gt12 = bool((second > 12).any())
+    if first_gt12 and second_gt12:
+        return None
+    if first_gt12:
+        return "dmy"
+    if second_gt12:
+        return "mdy"
+    return None
+
+
+def _smart_date_parse(series: pd.Series) -> tuple:
+    """
+    Parse a date-like object column to datetime without silently guessing
+    day/month order.
+
+    1. Detect the column convention (dmy/mdy) from any value where one slot
+       exceeds 12.
+    2. Try the convention-appropriate slash/dash formats first, then a list of
+       unambiguous formats (ISO, named months, compact).
+    3. If the convention is undeterminable, fall back to dayfirst=True but
+       FLAG it — the result may be wrong for genuinely US-format data.
+
+    Returns: (parsed_series, note) where `note` describes the convention used
+    or the assumption made (None if nothing noteworthy).
+    """
+    convention = _detect_date_convention(series)
+
+    if convention == "dmy":
+        primary = ["%d/%m/%Y", "%d-%m-%Y", "%d/%m/%y", "%d-%m-%y"]
+        note = "day-first order detected from the data (a day value exceeded 12)"
+    elif convention == "mdy":
+        primary = ["%m/%d/%Y", "%m-%d-%Y", "%m/%d/%y", "%m-%d-%y"]
+        note = "month-first order detected from the data (a day value exceeded 12)"
+    else:
+        primary = []
+        note = None
+
+    # Unambiguous formats — order does not matter.
+    unambiguous = [
+        "%Y-%m-%d", "%Y/%m/%d", "%Y%m%d",
+        "%d %b %Y", "%d %B %Y", "%b %d, %Y", "%B %d, %Y",
+    ]
+    formats = primary + unambiguous
+
+    str_series = series.astype(str).where(series.notna(), other=None)
+    result = pd.Series(pd.NaT, index=series.index, dtype="datetime64[ns]")
+
+    for fmt in formats:
+        still_nat = result.isna() & series.notna()
+        if not still_nat.any():
+            break
+        with _warnings.catch_warnings():
+            _warnings.simplefilter("ignore")
+            parsed = pd.to_datetime(str_series[still_nat], format=fmt, errors="coerce")
+        result.update(parsed[parsed.notna()])
+
+    # Ambiguous slash/dash dates no unambiguous format caught.
+    still_nat = result.isna() & series.notna()
+    if still_nat.any():
+        with _warnings.catch_warnings():
+            _warnings.simplefilter("ignore")
+            fallback = pd.to_datetime(str_series[still_nat], dayfirst=True, errors="coerce")
+        result.update(fallback[fallback.notna()])
+        if convention is None:
+            note = ("ORDER COULD NOT BE DETERMINED from the data — assumed "
+                    "day-first; verify manually if this is US-format data")
+
+    return result, note
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -484,7 +575,6 @@ def load_file(file_bytes: bytes, filename: str) -> pd.DataFrame:
     """
     Parse uploaded file bytes into a DataFrame.
 
-    Mirrors Session 27 content:
     - CSV with encoding fallback (utf-8 → latin-1 → cp1252)
     - Excel via openpyxl
 
@@ -506,23 +596,18 @@ def load_file(file_bytes: bytes, filename: str) -> pd.DataFrame:
     raise ValueError(f"Unsupported format '.{ext}'. Upload CSV or Excel.")
 
 
+@st.cache_data(show_spinner=False)
 def assess_data(df: pd.DataFrame) -> dict:
     """
-    Full structural audit — maps directly to Session 28 assessment methodology.
+    Full structural audit across the five data-quality dimensions.
 
-    Checks (in Session 28 order):
-      - Shape, dtypes, sample
-      - Missing values (Completeness)
-      - Duplicates (Validity / Accuracy)
-      - Cardinality of object columns
-      - IQR outliers (Accuracy)
-      - Skewness (Validity)
-      - Date-like strings (Validity)
-      - Semantic range violations (Accuracy)
+    Checks: shape, dtypes, missing (Completeness), duplicates (Accuracy),
+    cardinality, IQR outliers (Accuracy), skewness (Validity), date-like and
+    numeric-like strings (Validity), low-cardinality → category, semantic range
+    violations (Accuracy).
 
-    Returns dict with keys:
-        shape, dtypes, missing, missing_pct, duplicate_count,
-        cardinality, outliers, skewness, suggestions
+    Returns dict with keys: shape, dtypes, missing, missing_pct,
+    duplicate_count, cardinality, outliers, skewness, suggestions.
     """
     a = {}
     a["shape"]   = df.shape
@@ -569,13 +654,15 @@ def assess_data(df: pd.DataFrame) -> dict:
                 skew[c] = round(sk, 3)
     a["skewness"] = skew
 
-    # ── Build suggestions (Session 28: Define step) ──
+    # ── Build suggestions ──
     suggestions = []
     already = set()
 
     # 1. Date-like strings → datetime  [Validity]
     for c in obj_cols:
         sample = df[c].dropna().head(60).astype(str)
+        if sample.empty:
+            continue
         rate = sample.str.match(
             r"(\d{4}[-/]\d{1,2}[-/]\d{1,2})|(\d{1,2}[-/]\d{1,2}[-/]\d{2,4})"
         ).mean()
@@ -585,25 +672,39 @@ def assess_data(df: pd.DataFrame) -> dict:
                 "reason": (
                     f"'{c}' is object dtype but {int(rate*100)}% of values "
                     "match date patterns. Text dtype prevents sorting, groupby, "
-                    "and date-part extraction."
+                    "and date-part extraction. Day/month order is detected at the "
+                    "column level before parsing — if it cannot be determined, "
+                    "the cleaning log will flag the assumption."
                 ),
             })
             already.add(c)
 
     # 2. Numeric stored as string  [Validity]
+    # Handles ₹/$/€/£, thousands separators, %, and accounting negatives (1,234).
     for c in obj_cols:
         if c in already:
             continue
-        sample = df[c].dropna().head(120).astype(str).str.strip()
-        cleaned = sample.str.replace(r"[₹$€£,%\s]", "", regex=True)
-        rate = cleaned.str.match(r"^-?\d+(\.\d+)?$").mean()
+        raw_sample = df[c].dropna().head(120).astype(str).str.strip()
+        if raw_sample.empty:
+            continue
+        test = raw_sample.str.replace(r"^\((.*)\)$", r"-\1", regex=True)
+        test = test.str.replace(r"[₹$€£,%\s]", "", regex=True)
+        rate = test.str.match(r"^-?\d+(\.\d+)?$").mean()
         if rate > 0.8:
+            is_pct = bool(raw_sample.str.contains("%").mean() > 0.5)
+            pct_note = (
+                " Values carry '%', so they will be divided by 100 on conversion "
+                "(e.g. 45% → 0.45)."
+                if is_pct else ""
+            )
             suggestions.append({
                 "type": "to_numeric", "col": c, "dim": "Validity",
+                "is_percent": is_pct,
                 "reason": (
                     f"'{c}' is object dtype but {int(rate*100)}% of values are "
-                    "numeric strings (after stripping ₹/$/%/£ symbols). "
-                    "Float/int dtype unlocks descriptive stats and correlation."
+                    "numeric strings (after stripping ₹/$/£/% and separators, and "
+                    "treating (x) as -x). Numeric dtype unlocks descriptive stats "
+                    f"and correlation.{pct_note}"
                 ),
             })
             already.add(c)
@@ -632,7 +733,7 @@ def assess_data(df: pd.DataFrame) -> dict:
             ),
         })
 
-    # 5. High-null columns (>50%) → drop  [Completeness]
+    # 5. High-null columns (>50%) → drop, else impute  [Completeness]
     for c, pct in a["missing_pct"].items():
         if pct > 50:
             suggestions.append({
@@ -657,7 +758,7 @@ def assess_data(df: pd.DataFrame) -> dict:
                 "reason": f"'{c}' is {pct}% null. {extra}",
             })
 
-    # 6. Semantic range violations  [Accuracy] — mirrors Session 28 example
+    # 6. Semantic range violations  [Accuracy]
     NON_NEG = ["age", "price", "cost", "count", "qty", "quantity",
                 "revenue", "sales", "salary", "amount", "weight",
                 "height", "duration", "distance", "volume", "units"]
@@ -679,12 +780,7 @@ def assess_data(df: pd.DataFrame) -> dict:
 
 
 def _dataset_info_block(df: pd.DataFrame, filename: str):
-    """
-    Render the Session 28 'Write a dataset summary + column descriptions' block.
-
-    This is shown automatically on load — mirrors the first two steps
-    of the Session 28 assessment methodology.
-    """
+    """Render the dataset summary + auto column descriptions shown on load."""
     num_cols = df.select_dtypes(include=[np.number]).columns.tolist()
     cat_cols = df.select_dtypes(include=["object", "category"]).columns.tolist()
     dt_cols  = df.select_dtypes(include=["datetime64"]).columns.tolist()
@@ -692,7 +788,7 @@ def _dataset_info_block(df: pd.DataFrame, filename: str):
 
     st.markdown("""
     <div class='dinfo'>
-      <div class='lbl'>Step 1 — Dataset Summary (Session 28)</div>
+      <div class='lbl'>Step 1 — Dataset Summary</div>
     """, unsafe_allow_html=True)
 
     c1, c2, c3 = st.columns(3)
@@ -737,16 +833,10 @@ def _dataset_info_block(df: pd.DataFrame, filename: str):
 
 def apply_cleaning(df: pd.DataFrame, suggestions: list) -> tuple:
     """
-    Apply all queued suggestions — maps to Session 28 'Code' step.
+    Apply all queued suggestions. Each step is independent (try/except) so one
+    failure does not block the rest.
 
-    Each step is independent (try/except) so one failure does not block the rest.
-
-    Args:
-        df:          Raw DataFrame.
-        suggestions: List of suggestion dicts from assess_data().
-
-    Returns:
-        (cleaned_df, log): tuple of cleaned DataFrame and list[str] of steps.
+    Returns: (cleaned_df, log) — cleaned DataFrame and list[str] of steps.
     """
     df  = df.copy()
     log = []
@@ -764,74 +854,40 @@ def apply_cleaning(df: pd.DataFrame, suggestions: list) -> tuple:
                 log.append(f"Dropped '{col}' (>50% null). [Completeness]")
 
             elif t == "to_datetime" and col in df.columns:
-
-                import warnings as _warnings
-
-                def _smart_date_parse(series: pd.Series) -> pd.Series:
-                    FORMATS = [
-                        "%Y-%m-%d",    # 2024-12-29  ISO — highest priority, unambiguous
-                        "%Y/%m/%d",    # 2024/12/29  ISO slash
-                        "%d/%m/%Y",    # 17/04/2022  EU day-first (day>12 disambiguates)
-                        "%m/%d/%Y",    # 10/22/2022  US month-first (day slot >12)
-                        "%d-%m-%Y",    # 17-04-2022  EU dash
-                        "%m-%d-%Y",    # 10-22-2022  US dash
-                        "%d/%m/%y",    # 17/04/22    EU short year
-                        "%m/%d/%y",    # 10/22/22    US short year
-                        "%d-%m-%y",    # 17-04-22    EU short year dash
-                        "%d %b %Y",    # 17 Apr 2022
-                        "%d %B %Y",    # 17 April 2022
-                        "%b %d, %Y",   # Apr 17, 2022
-                        "%B %d, %Y",   # April 17, 2022
-                        "%Y%m%d",      # 20220417 compact
-                    ]
-
-                    # Convert to strings; keep original null positions as None
-                    str_series = series.astype(str).where(series.notna(), other=None)
-                    result = pd.Series(
-                        pd.NaT, index=series.index, dtype="datetime64[ns]"
-                    )
-
-                    for fmt in FORMATS:
-                        still_nat = result.isna() & series.notna()
-                        if not still_nat.any():
-                            break
-                        with _warnings.catch_warnings():
-                            _warnings.simplefilter("ignore")
-                            parsed = pd.to_datetime(
-                                str_series[still_nat], format=fmt, errors="coerce"
-                            )
-                        # update() only fills NaT positions — never overwrites
-                        # a successfully parsed value with NaT
-                        result.update(parsed[parsed.notna()])
-
-                    # Final fallback: pandas free-form with dayfirst=True
-                    still_nat = result.isna() & series.notna()
-                    if still_nat.any():
-                        with _warnings.catch_warnings():
-                            _warnings.simplefilter("ignore")
-                            fallback = pd.to_datetime(
-                                str_series[still_nat], dayfirst=True, errors="coerce"
-                            )
-                        result.update(fallback[fallback.notna()])
-
-                    return result
-
                 before_nulls = int(df[col].isna().sum())
-                df[col]      = _smart_date_parse(df[col])
-                after_nulls  = int(df[col].isna().sum())
-                new_nats     = max(0, after_nulls - before_nulls)
-                nat_note     = (
-                    f" ⚠ {new_nats} value(s) could not be parsed in any known "
-                    "format → NaT (inspect those rows manually)"
-                    if new_nats
-                    else " — 0 new NaTs created"
-                )
-                log.append(f"'{col}' → datetime64{nat_note}. [Validity]")
+                parsed, conv_note = _smart_date_parse(df[col])
+                df[col] = parsed
+                after_nulls = int(df[col].isna().sum())
+                new_nats = max(0, after_nulls - before_nulls)
+
+                bits = [f"'{col}' → datetime64"]
+                if conv_note:
+                    bits.append(conv_note)
+                if new_nats:
+                    bits.append(
+                        f"⚠ {new_nats} value(s) unparseable in any known format → "
+                        "NaT (inspect those rows manually)"
+                    )
+                else:
+                    bits.append("0 new NaTs created")
+                log.append(" · ".join(bits) + ". [Validity]")
 
             elif t == "to_numeric" and col in df.columns:
-                cleaned = df[col].astype(str).str.replace(r"[₹$€£,%\s]", "", regex=True)
-                df[col] = pd.to_numeric(cleaned, errors="coerce")
-                log.append(f"'{col}' → numeric (symbols stripped). [Validity]")
+                s = df[col].astype(str).str.strip()
+                s = s.str.replace(r"^\((.*)\)$", r"-\1", regex=True)   # accounting negatives
+                had_pct = bool(sug.get("is_percent", False))
+                s = s.str.replace(r"[₹$€£,%\s]", "", regex=True)
+                out = pd.to_numeric(s, errors="coerce")
+                if had_pct:
+                    out = out / 100.0
+                    df[col] = out
+                    log.append(
+                        f"'{col}' → numeric; '%' values divided by 100 "
+                        "(e.g. 45% → 0.45). [Validity]"
+                    )
+                else:
+                    df[col] = out
+                    log.append(f"'{col}' → numeric (symbols/separators stripped). [Validity]")
 
             elif t == "to_category" and col in df.columns:
                 df[col] = df[col].astype("category")
@@ -847,6 +903,8 @@ def apply_cleaning(df: pd.DataFrame, suggestions: list) -> tuple:
                 if df[col].isnull().any():
                     mode_s = df[col].mode()
                     if not mode_s.empty:
+                        # categorical fillna requires the value to be an existing
+                        # category — mode always is, so this is safe.
                         df[col] = df[col].fillna(mode_s.iloc[0])
                         log.append(
                             f"'{col}' nulls → mode ('{mode_s.iloc[0]}'). [Completeness]"
@@ -863,7 +921,15 @@ def apply_cleaning(df: pd.DataFrame, suggestions: list) -> tuple:
     return df, log
 
 
+@st.cache_data(show_spinner=False)
 def build_eda_charts(df: pd.DataFrame) -> list:
+    """
+    Build the standard EDA chart set with per-chart rationale.
+
+    Cached on the frame contents so charts are not rebuilt on every Streamlit
+    rerun (e.g. each EDA-chat message). Guarded against degenerate data such as
+    constant columns that produce NaN correlations.
+    """
     charts = []
 
     num_cols = df.select_dtypes(include=[np.number]).columns.tolist()
@@ -871,8 +937,6 @@ def build_eda_charts(df: pd.DataFrame) -> list:
     dt_cols  = df.select_dtypes(include=["datetime64"]).columns.tolist()
 
     # ── 1. Histogram + mean/median overlays ───────────────────────────────
-    # First thing a real analyst does: look at each numeric column's shape.
-    # Determines imputation strategy and whether transformations are needed.
     for col in num_cols[:5]:
         s = df[col].dropna()
         if len(s) < 5:
@@ -920,7 +984,6 @@ def build_eda_charts(df: pd.DataFrame) -> list:
         })
 
     # ── 2. Z-score box plot grid — outlier audit ──────────────────────────
-    # After individual distributions, compare spread and outliers across ALL columns.
     if len(num_cols) >= 2:
         df_z = df[num_cols].copy()
         for c in num_cols:
@@ -935,7 +998,6 @@ def build_eda_charts(df: pd.DataFrame) -> list:
             color_discrete_sequence=px.colors.qualitative.Pastel,
             points="outliers",
         )
-        # FIX: px.box already sets xaxis/yaxis — pass extra args separately
         _layout(fig,
                 "Outlier Audit — Z-Score Box Plots (all numeric columns)",
                 xt="Column", yt="Z-Score (normalised)")
@@ -960,7 +1022,6 @@ def build_eda_charts(df: pd.DataFrame) -> list:
         })
 
     # ── 3. Pearson correlation heatmap ───────────────────────────────────
-    # Before feature selection or modelling, survey all pairwise linear relationships.
     if len(num_cols) >= 3:
         corr = df[num_cols].corr(numeric_only=True).round(2)
         fig  = go.Figure(go.Heatmap(
@@ -976,15 +1037,21 @@ def build_eda_charts(df: pd.DataFrame) -> list:
         _layout(fig, "Pearson Correlation Matrix")
 
         corr_abs = corr.abs()
-        np.fill_diagonal(corr_abs.values, 0)
-        top_pair = corr_abs.stack().idxmax()
-        top_r    = round(corr.loc[top_pair[0], top_pair[1]], 3)
+        #np.fill_diagonal(corr_abs.values, 0)
+        off_diag = ~np.eye(corr_abs.shape[0], dtype=bool)
+        stacked = corr_abs.stack().dropna()
+        if not stacked.empty:
+            top_pair = stacked.idxmax()
+            top_r    = round(corr.loc[top_pair[0], top_pair[1]], 3)
+            pair_txt = f"Strongest pair: {top_pair[0]} vs {top_pair[1]} (r={top_r}). "
+        else:
+            pair_txt = "No usable correlations (constant columns produce NaN). "
 
         charts.append({
             "title": "Correlation Matrix", "fig": fig,
             "why_this": (
                 f"Covers all {len(num_cols)*(len(num_cols)-1)//2} column pairs in one view. "
-                f"Strongest pair: {top_pair[0]} vs {top_pair[1]} (r={top_r}). "
+                f"{pair_txt}"
                 "Blue = positive, Red = negative. Essential for spotting multicollinearity."
             ),
             "alternatives": (
@@ -998,49 +1065,59 @@ def build_eda_charts(df: pd.DataFrame) -> list:
             ),
         })
 
-    # ── 4. Scatter for most-correlated pair ──────────────────────────────
-    # The heatmap gives r — scatter tells you if the relationship is truly linear.
+    # ── 4. Scatter for most-correlated pair (manual OLS line, no statsmodels) ─
     if len(num_cols) >= 2:
         corr2 = df[num_cols].corr(numeric_only=True).abs()
-        np.fill_diagonal(corr2.values, 0)
-        pair  = corr2.stack().idxmax()
-        c1, c2 = pair[0], pair[1]
-        r_val  = round(df[[c1, c2]].corr().iloc[0, 1], 3)
-        color_col = cat_cols[0] if cat_cols else None
+        #np.fill_diagonal(corr2.values, 0)
+        off_diag2 = ~np.eye(corr2.shape[0], dtype=bool)
+        stacked2 = corr2.stack().dropna()
+        if not stacked2.empty:
+            pair  = stacked2.idxmax()
+            c1, c2 = pair[0], pair[1]
+            r_val  = round(df[[c1, c2]].corr().iloc[0, 1], 3)
+            color_col = cat_cols[0] if cat_cols else None
 
-        fig = px.scatter(
-            df.dropna(subset=[c1, c2]),
-            x=c1, y=c2,
-            color=color_col,
-            opacity=0.55,
-            trendline="ols",
-            trendline_color_override="#f0a020",
-            color_discrete_sequence=px.colors.qualitative.Set2,
-        )
-        # FIX: px.scatter already sets xaxis/yaxis — _layout merges cleanly
-        _layout(fig, f"Scatter — {c1} vs {c2}  (r = {r_val})", xt=c1, yt=c2)
+            sub = df.dropna(subset=[c1, c2])
+            fig = px.scatter(
+                sub, x=c1, y=c2,
+                color=color_col,
+                opacity=0.55,
+                color_discrete_sequence=px.colors.qualitative.Set2,
+            )
+            # Manual OLS fit via numpy — avoids the statsmodels soft-dependency
+            # that px.scatter(trendline="ols") requires.
+            if len(sub) >= 2 and sub[c1].nunique() > 1:
+                xv = sub[c1].astype(float).to_numpy()
+                yv = sub[c2].astype(float).to_numpy()
+                slope, intercept = np.polyfit(xv, yv, 1)
+                xs = np.linspace(float(xv.min()), float(xv.max()), 100)
+                fig.add_trace(go.Scatter(
+                    x=xs, y=slope * xs + intercept,
+                    mode="lines", name="OLS fit",
+                    line=dict(color="#f0a020", width=2),
+                ))
+            _layout(fig, f"Scatter — {c1} vs {c2}  (r = {r_val})", xt=c1, yt=c2)
 
-        charts.append({
-            "title": f"Scatter — {c1} vs {c2}", "fig": fig,
-            "why_this": (
-                f"Scatter for the strongest correlated pair (r={r_val}). "
-                "OLS trendline (amber) confirms linearity or reveals that r is "
-                "inflated by a cluster of outliers. "
-                + (f"Coloured by '{color_col}' to check subgroup effects." if color_col else "")
-            ),
-            "alternatives": (
-                "Heatmap shows r but not non-linearity, heteroskedasticity, or clusters. "
-                "Line chart assumes time-ordering — wrong here. "
-                "Scatter is the only chart showing every individual observation relationship."
-            ),
-            "question": (
-                f"Is {c1}–{c2} truly linear? Are outliers driving the correlation? "
-                "Do subgroups behave differently?"
-            ),
-        })
+            charts.append({
+                "title": f"Scatter — {c1} vs {c2}", "fig": fig,
+                "why_this": (
+                    f"Scatter for the strongest correlated pair (r={r_val}). "
+                    "OLS trendline (amber) confirms linearity or reveals that r is "
+                    "inflated by a cluster of outliers. "
+                    + (f"Coloured by '{color_col}' to check subgroup effects." if color_col else "")
+                ),
+                "alternatives": (
+                    "Heatmap shows r but not non-linearity, heteroskedasticity, or clusters. "
+                    "Line chart assumes time-ordering — wrong here. "
+                    "Scatter is the only chart showing every individual observation relationship."
+                ),
+                "question": (
+                    f"Is {c1}–{c2} truly linear? Are outliers driving the correlation? "
+                    "Do subgroups behave differently?"
+                ),
+            })
 
     # ── 5. Horizontal bar — categorical frequency ─────────────────────────
-    # First question for any categorical column: how is frequency distributed?
     for col in cat_cols[:3]:
         vc = df[col].value_counts().head(20).reset_index()
         vc.columns = [col, "count"]
@@ -1054,7 +1131,6 @@ def build_eda_charts(df: pd.DataFrame) -> list:
             text=[f"{p}%" for p in vc["pct"]],
         )
         fig.update_traces(textposition="outside")
-        # FIX: px.bar already set xaxis/yaxis; pass categoryorder as extra_y
         _layout(
             fig,
             f"Category Frequency — {col}",
@@ -1063,7 +1139,7 @@ def build_eda_charts(df: pd.DataFrame) -> list:
         )
         fig.update_layout(coloraxis_showscale=False)
 
-        dom_pct = vc["pct"].iloc[-1]
+        dom_pct = vc["pct"].iloc[-1] if not vc.empty else 0
         charts.append({
             "title": f"Frequency — {col}", "fig": fig,
             "why_this": (
@@ -1085,7 +1161,6 @@ def build_eda_charts(df: pd.DataFrame) -> list:
         })
 
     # ── 6. Time series + rolling mean ─────────────────────────────────────
-    # If datetime detected: is there a trend? Line chart is the only correct choice.
     if dt_cols and num_cols:
         dt_col  = dt_cols[0]
         val_col = num_cols[0]
@@ -1127,7 +1202,6 @@ def build_eda_charts(df: pd.DataFrame) -> list:
             })
 
     # ── 7. Null positional heatmap ────────────────────────────────────────
-    # Count per column tells you HOW MUCH is missing. Position tells you WHERE.
     miss_cols = [c for c in df.columns if df[c].isnull().any()]
     if miss_cols:
         sample = df[miss_cols].head(250).isnull().astype(int)
@@ -1166,26 +1240,25 @@ def build_eda_charts(df: pd.DataFrame) -> list:
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# STAGE 01 — DEFINE SCOPE  (Framework 1: 5-Question Framework)
+# STAGE 01 — DEFINE SCOPE
 # ─────────────────────────────────────────────────────────────────────────────
 if stage == "01 · Define Scope":
 
     page_header(
         "STAGE 01", "Define Scope",
-        "Framework 1: Write the 5 scope questions before touching the data.",
+        "Write the scope questions before touching the data.",
     )
 
     insight_block(
         "A real analyst defines what they are trying to find out <b>before</b> loading the data. "
         "This prevents post-hoc fishing (p-hacking). "
         "Every chart and conclusion produced later is evaluated against these questions.",
-        label="Why This Step Matters (Session 28)", color="amber",
+        label="Why This Step Matters", color="amber",
     )
 
     st.markdown("""
     <div class='dinfo'>
-      <div class='lbl'>Framework 1 — The 5-Question Framework (@askdatadawn)</div>
-      Answer these before you begin:<br>
+      <div class='lbl'>Scoping Framework — five questions to answer first</div>
       <b>1.</b> What decision does this analysis need to inform?<br>
       <b>2.</b> Who is the audience, and what do they already believe?<br>
       <b>3.</b> What data is available?<br>
@@ -1199,7 +1272,6 @@ if stage == "01 · Define Scope":
 
     with c1:
         st.markdown("**Add a Scope Question**")
-        # FIX: label must be non-empty string
         new_q = st.text_area(
             "Scope question input",
             placeholder=(
@@ -1263,13 +1335,13 @@ if stage == "01 · Define Scope":
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# STAGE 02 — LOAD & ASSESS  (Session 28: Data Accessing + Assessment)
+# STAGE 02 — LOAD & ASSESS
 # ─────────────────────────────────────────────────────────────────────────────
 elif stage == "02 · Load & Assess":
 
     page_header(
         "STAGE 02", "Load & Assess",
-        "Session 28: Gather → Summary → Column Descriptions → Assess → Document Issues",
+        "Gather → Summary → Column Descriptions → Assess → Document Issues",
     )
 
     uploaded = st.file_uploader("Upload CSV or Excel", type=["csv", "xlsx", "xls"])
@@ -1298,13 +1370,13 @@ elif stage == "02 · Load & Assess":
         insight_block("Upload a file above to begin.", label="Waiting", color="amber")
         st.stop()
 
-    # ── Session 28: Step 1+2 — Summary + Column Descriptions ──
+    # ── Step 1+2 — Summary + Column Descriptions ──
     _dataset_info_block(df, st.session_state.get("filename", ""))
 
-    # ── Session 28: Step 3 — Programmatic Assessment ──
+    # ── Step 3 — Programmatic Assessment ──
     st.markdown("---")
     st.markdown(
-        "<div class='dinfo'><div class='lbl'>Step 3 — Programmatic Assessment (Session 28)</div></div>",
+        "<div class='dinfo'><div class='lbl'>Step 3 — Programmatic Assessment</div></div>",
         unsafe_allow_html=True,
     )
 
@@ -1400,22 +1472,11 @@ elif stage == "02 · Load & Assess":
             st.info("No numeric columns in this dataset.")
 
     with t_issues:
-        # ── Session 28: Document Issues with Quality Dimension labels ──
         sugs = a["suggestions"]
-        ICONS = {
-            "to_datetime":     ("🔄", "Convert → datetime"),
-            "to_numeric":      ("🔄", "Convert → numeric"),
-            "to_category":     ("🔄", "Convert → category"),
-            "drop_duplicates": ("🗑",  "Remove duplicates"),
-            "drop_col":        ("❌", "Drop column"),
-            "fill_median":     ("🩹", "Impute with median"),
-            "fill_mode":       ("🩹", "Impute with mode"),
-            "range_flag":      ("⚠",  "Range violation"),
-        }
         if sugs:
             st.markdown(f"**{len(sugs)} issue(s) found — classified by quality dimension:**")
             for i, s in enumerate(sugs, 1):
-                icon, lbl = ICONS.get(s["type"], ("?", s["type"]))
+                icon, lbl = STEP_ICONS.get(s["type"], ("?", s["type"]))
                 dim = s.get("dim", "")
                 with st.expander(f"{icon}  [{i}]  {s['col']}  ·  {lbl}"):
                     if dim:
@@ -1469,13 +1530,13 @@ elif stage == "02 · Load & Assess":
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# STAGE 03 — CLEAN DATA  (Session 28: Define → Code → Test)
+# STAGE 03 — CLEAN DATA
 # ─────────────────────────────────────────────────────────────────────────────
 elif stage == "03 · Clean Data":
 
     page_header(
         "STAGE 03", "Clean Data",
-        "Session 28: Define → Code → Test. Every step is documented.",
+        "Define → Code → Test. Every step is documented.",
     )
 
     df_orig = st.session_state.get("df_original")
@@ -1484,16 +1545,6 @@ elif stage == "03 · Clean Data":
         st.stop()
 
     sugs = st.session_state.get("suggestions", [])
-    ICONS = {
-        "to_datetime":     ("🔄", "Convert → datetime"),
-        "to_numeric":      ("🔄", "Convert → numeric"),
-        "to_category":     ("🔄", "Convert → category"),
-        "drop_duplicates": ("🗑",  "Remove duplicates"),
-        "drop_col":        ("❌", "Drop column"),
-        "fill_median":     ("🩹", "Impute with median"),
-        "fill_mode":       ("🩹", "Impute with mode"),
-        "range_flag":      ("⚠",  "Flag — manual review"),
-    }
 
     if not sugs:
         insight_block(
@@ -1506,7 +1557,7 @@ elif stage == "03 · Clean Data":
             "Review each below, then apply all at once."
         )
         for i, s in enumerate(sugs, 1):
-            icon, lbl = ICONS.get(s["type"], ("?", s["type"]))
+            icon, lbl = STEP_ICONS.get(s["type"], ("?", s["type"]))
             dim = s.get("dim", "")
             with st.expander(f"{icon}  [{i}]  {s['col']}  ·  {lbl}"):
                 if dim:
@@ -1543,10 +1594,10 @@ elif stage == "03 · Clean Data":
         st.session_state["cleaning_log"] = []
         st.info("Reset to original.")
 
-    # ── Test step (Session 28) ──
+    # ── Test step ──
     log = st.session_state.get("cleaning_log", [])
     if log:
-        st.markdown("#### Cleaning Log — Test (Session 28: verify each step worked)")
+        st.markdown("#### Cleaning Log — Test (verify each step worked)")
         for i, entry in enumerate(log, 1):
             st.markdown(
                 f"<div class='sr'>"
@@ -1583,13 +1634,13 @@ elif stage == "03 · Clean Data":
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# STAGE 04 — EXPLORE (EDA)  (Framework 2: Execution Chain)
+# STAGE 04 — EXPLORE (EDA)
 # ─────────────────────────────────────────────────────────────────────────────
 elif stage == "04 · Explore (EDA)":
 
     page_header(
         "STAGE 04", "Exploratory Data Analysis",
-        "Framework 2: Every chart is chosen for a specific analytical reason.",
+        "Every chart is chosen for a specific analytical reason.",
     )
 
     df_eda = st.session_state.get("df_clean")
@@ -1624,6 +1675,8 @@ elif stage == "04 · Explore (EDA)":
             d["skew"]     = nd.skew().round(3)
             d["kurtosis"] = nd.kurtosis().round(3)
             st.dataframe(d, width="stretch")
+        else:
+            st.info("No numeric columns to describe.")
 
     st.markdown("---")
     st.markdown("#### Ask DataGPT About the Data")
@@ -1638,7 +1691,6 @@ elif stage == "04 · Explore (EDA)":
                 unsafe_allow_html=True,
             )
 
-        # FIX: label must be non-empty
         user_q = st.text_input(
             "EDA question",
             placeholder="e.g. Should I log-transform revenue before regression?",
@@ -1656,7 +1708,11 @@ elif stage == "04 · Explore (EDA)":
             if not user_q.strip():
                 st.warning("Enter a question first.")
             else:
-                num_stats = df_eda.describe(include=[np.number]).round(3).to_string()[:2000]
+                num_df = df_eda.select_dtypes(include=[np.number])
+                num_stats = (
+                    num_df.describe().round(3).to_string()[:2000]
+                    if not num_df.empty else "(no numeric columns)"
+                )
                 cat_info  = {
                     c: df_eda[c].value_counts().head(5).to_dict()
                     for c in df_eda.select_dtypes(
@@ -1684,13 +1740,13 @@ elif stage == "04 · Explore (EDA)":
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# STAGE 05 — CONCLUSIONS  (Framework 3: Stress-Test Approach)
+# STAGE 05 — CONCLUSIONS
 # ─────────────────────────────────────────────────────────────────────────────
 elif stage == "05 · Conclusions":
 
     page_header(
         "STAGE 05", "Conclusions",
-        "Framework 3: Answer scope questions with evidence, then stress-test the findings.",
+        "Answer scope questions with evidence, then stress-test the findings.",
     )
 
     df_c = st.session_state.get("df_clean")
@@ -1741,7 +1797,7 @@ elif stage == "05 · Conclusions":
             top  = (
                 corr.abs()
                 .where(np.triu(np.ones(corr.shape), k=1).astype(bool))
-                .stack().nlargest(5)
+                .stack().dropna().nlargest(5)
             )
             corr_sum = str(top.round(3).to_dict())
 
@@ -1779,9 +1835,9 @@ elif stage == "05 · Conclusions":
         insight_block(st.session_state["conclusions"], label="DataGPT · Conclusions")
 
         st.markdown("---")
-        # ── Framework 3: Stress-Test ──
+        # ── Stress-Test ──
         st.markdown(
-            "<div class='dinfo'><div class='lbl'>Framework 3 — Stress-Test (@askdatadawn)</div>"
+            "<div class='dinfo'><div class='lbl'>Stress-Test</div>"
             "Ask a skeptical senior data scientist to critique the methodology before presenting.</div>",
             unsafe_allow_html=True,
         )
@@ -1811,7 +1867,7 @@ elif stage == "05 · Conclusions":
         if st.session_state["stress_test"]:
             insight_block(
                 st.session_state["stress_test"],
-                label="DataGPT · Stress-Test (Framework 3)",
+                label="DataGPT · Stress-Test",
                 color="amber",
             )
 
@@ -1895,7 +1951,7 @@ elif stage == "06 · Report":
                     report = call_llm(
                         groq_client, model, prompt, max_tokens=2000, temperature=0.3
                     )
-                    report += f"\n\n---\n*Generated by DataGPT· {ts}*"
+                    report += f"\n\n---\n*Generated by DataGPT · {ts}*"
                     st.session_state["case_report"] = report
                 except ValueError as e:
                     st.error(str(e))
