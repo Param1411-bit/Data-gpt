@@ -222,14 +222,48 @@ init_state()
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# GROQ — current non-deprecated models only
+# GROQ — models are fetched live so the dropdown never goes stale
 # ─────────────────────────────────────────────────────────────────────────────
-MODELS = {
-    "llama-3.3-70b-versatile": "LLaMA 3.3 · 70B  (best quality)",
+# Groq deprecates models roughly monthly, so a hardcoded list rots fast
+# (mixtral-8x7b-32768 and gemma2-9b-it were both retired during 2025). The list
+# is now pulled from the API once a key exists; FALLBACK_MODELS only shows
+# before a key is entered or if the call fails.
+FALLBACK_MODELS = {
+    "llama-3.3-70b-versatile": "LLaMA 3.3 · 70B  (versatile)",
     "llama-3.1-8b-instant":    "LLaMA 3.1 · 8B   (fastest)",
-    "mixtral-8x7b-32768":      "Mixtral · 8×7B   (long context)",
-    "gemma2-9b-it":            "Gemma 2 · 9B     (balanced)",
 }
+
+# Substrings marking a model as NOT a chat-completion model — filtered out so
+# the dropdown only offers things call_llm can actually use.
+_NON_CHAT_HINTS = (
+    "whisper", "tts", "embed", "guard", "moderation",
+    "vision-preview", "playai", "orpheus",
+)
+
+
+@st.cache_data(show_spinner=False, ttl=3600, max_entries=8)
+def fetch_chat_models(api_key: str) -> dict:
+    """
+    Pull the live model list from Groq and keep only chat-completion models.
+
+    Cached for an hour per key so models.list() is not called on every rerun.
+    Returns {model_id: label}. Falls back to FALLBACK_MODELS on any failure
+    (no key yet, network error, auth error) so the UI always has options.
+    """
+    key = (api_key or "").strip()
+    if not key:
+        return dict(FALLBACK_MODELS)
+    try:
+        listed = Groq(api_key=key).models.list().data
+        out = {}
+        for m in listed:
+            mid = (getattr(m, "id", "") or "").strip()
+            if not mid or any(h in mid.lower() for h in _NON_CHAT_HINTS):
+                continue
+            out[mid] = mid
+        return out or dict(FALLBACK_MODELS)
+    except Exception:
+        return dict(FALLBACK_MODELS)
 
 SYSTEM_PROMPT = """You are DataGPT — a senior data analyst with 10+ years of experience.
 Rules:
@@ -254,19 +288,25 @@ def call_llm(
     system: str = SYSTEM_PROMPT,
     temperature: float = 0.35,
     max_tokens: int = 1800,
+    history: Optional[list] = None,
 ) -> str:
     """
     Call Groq chat completion with granular error handling.
 
+    `history` is an optional list of prior {"role", "content"} turns inserted
+    between the system prompt and the current user message, so multi-turn chat
+    actually carries context instead of treating every question in isolation.
+
     Raises ValueError with a user-readable message on auth/rate/model errors.
     """
+    messages = [{"role": "system", "content": system}]
+    if history:
+        messages.extend(history)
+    messages.append({"role": "user", "content": user_msg})
     try:
         resp = client.chat.completions.create(
             model=model,
-            messages=[
-                {"role": "system", "content": system},
-                {"role": "user",   "content": user_msg},
-            ],
+            messages=messages,
             temperature=temperature,
             max_tokens=max_tokens,
         )
@@ -333,8 +373,9 @@ with st.sidebar:
         "Groq API Key", type="password", placeholder="gsk_...",
         help="Free at console.groq.com", label_visibility="collapsed",
     )
-    model = st.selectbox("Model", list(MODELS.keys()),
-                         format_func=lambda m: MODELS[m])
+    model_map = fetch_chat_models(api_key)
+    model = st.selectbox("Model", list(model_map.keys()),
+                         format_func=lambda m: model_map.get(m, m))
 
     groq_client = make_client(api_key)
     if api_key:
@@ -570,33 +611,60 @@ def _smart_date_parse(series: pd.Series) -> tuple:
 # DATA FUNCTIONS
 # ─────────────────────────────────────────────────────────────────────────────
 
-@st.cache_data(show_spinner=False)
+# Upload guards — Streamlit Community Cloud gives ~1 GB RAM, and pandas needs
+# several× the file size in memory, so reject oversized inputs before the
+# assessment/describe passes (which run on the full frame) can OOM the container.
+MAX_FILE_MB = 50
+MAX_ROWS = 500_000
+
+
+@st.cache_data(show_spinner=False, ttl=3600, max_entries=8)
 def load_file(file_bytes: bytes, filename: str) -> pd.DataFrame:
     """
     Parse uploaded file bytes into a DataFrame.
 
-    - CSV with encoding fallback (utf-8 → latin-1 → cp1252)
-    - Excel via openpyxl
+    - Rejects files over MAX_FILE_MB before parsing.
+    - CSV with encoding fallback (utf-8 → latin-1 → cp1252).
+    - Excel via openpyxl.
+    - Rejects frames over MAX_ROWS after parsing.
 
     Raises ValueError with a user-readable message on failure.
     """
+    size_mb = len(file_bytes) / 1024 ** 2
+    if size_mb > MAX_FILE_MB:
+        raise ValueError(
+            f"File is {size_mb:.0f} MB — over the {MAX_FILE_MB} MB cap for this "
+            "hosted demo. Sample the data down, or run locally to raise the cap."
+        )
+
     ext = filename.rsplit(".", 1)[-1].lower()
     if ext == "csv":
+        df = None
         for enc in ("utf-8", "latin-1", "cp1252"):
             try:
-                return pd.read_csv(io.BytesIO(file_bytes), encoding=enc)
+                df = pd.read_csv(io.BytesIO(file_bytes), encoding=enc)
+                break
             except UnicodeDecodeError:
                 continue
-        raise ValueError("Cannot decode CSV — try re-saving with UTF-8 encoding.")
-    if ext in ("xlsx", "xls"):
+        if df is None:
+            raise ValueError("Cannot decode CSV — try re-saving with UTF-8 encoding.")
+    elif ext in ("xlsx", "xls"):
         try:
-            return pd.read_excel(io.BytesIO(file_bytes))
+            df = pd.read_excel(io.BytesIO(file_bytes))
         except Exception as e:
             raise ValueError(f"Excel parse error: {e}") from e
-    raise ValueError(f"Unsupported format '.{ext}'. Upload CSV or Excel.")
+    else:
+        raise ValueError(f"Unsupported format '.{ext}'. Upload CSV or Excel.")
+
+    if len(df) > MAX_ROWS:
+        raise ValueError(
+            f"{len(df):,} rows — over the {MAX_ROWS:,} row cap for this hosted "
+            "demo. Sample the data down, or run locally to raise the cap."
+        )
+    return df
 
 
-@st.cache_data(show_spinner=False)
+@st.cache_data(show_spinner=False, ttl=3600, max_entries=8)
 def assess_data(df: pd.DataFrame) -> dict:
     """
     Full structural audit across the five data-quality dimensions.
@@ -873,17 +941,22 @@ def apply_cleaning(df: pd.DataFrame, suggestions: list) -> tuple:
                 log.append(" · ".join(bits) + ". [Validity]")
 
             elif t == "to_numeric" and col in df.columns:
-                s = df[col].astype(str).str.strip()
-                s = s.str.replace(r"^\((.*)\)$", r"-\1", regex=True)   # accounting negatives
-                had_pct = bool(sug.get("is_percent", False))
+                raw = df[col].astype(str).str.strip()
+                # Flag the values that actually carry a '%' BEFORE stripping, so
+                # only those get divided by 100. A mixed column ('45%' next to an
+                # already-decimal '0.45') is no longer uniformly corrupted.
+                pct_mask = raw.str.contains("%", na=False)
+                s = raw.str.replace(r"^\((.*)\)$", r"-\1", regex=True)  # accounting negatives
                 s = s.str.replace(r"[₹$€£,%\s]", "", regex=True)
                 out = pd.to_numeric(s, errors="coerce")
-                if had_pct:
-                    out = out / 100.0
+                if pct_mask.any():
+                    # keep where NOT percent; divide only the percent rows by 100
+                    out = out.where(~pct_mask, out / 100.0)
                     df[col] = out
+                    n_pct = int(pct_mask.sum())
                     log.append(
-                        f"'{col}' → numeric; '%' values divided by 100 "
-                        "(e.g. 45% → 0.45). [Validity]"
+                        f"'{col}' → numeric; {n_pct} '%' value(s) divided by 100 "
+                        "(e.g. 45% → 0.45); non-% values left as-is. [Validity]"
                     )
                 else:
                     df[col] = out
@@ -921,7 +994,7 @@ def apply_cleaning(df: pd.DataFrame, suggestions: list) -> tuple:
     return df, log
 
 
-@st.cache_data(show_spinner=False)
+@st.cache_data(show_spinner=False, ttl=3600, max_entries=8)
 def build_eda_charts(df: pd.DataFrame) -> list:
     """
     Build the standard EDA chart set with per-chart rationale.
@@ -1037,9 +1110,10 @@ def build_eda_charts(df: pd.DataFrame) -> list:
         _layout(fig, "Pearson Correlation Matrix")
 
         corr_abs = corr.abs()
-        #np.fill_diagonal(corr_abs.values, 0)
+        # pandas Copy-on-Write makes .values read-only, so np.fill_diagonal(...)
+        # raises ValueError. Mask the diagonal instead of mutating in place.
         off_diag = ~np.eye(corr_abs.shape[0], dtype=bool)
-        stacked = corr_abs.stack().dropna()
+        stacked = corr_abs.where(off_diag).stack().dropna()
         if not stacked.empty:
             top_pair = stacked.idxmax()
             top_r    = round(corr.loc[top_pair[0], top_pair[1]], 3)
@@ -1068,7 +1142,7 @@ def build_eda_charts(df: pd.DataFrame) -> list:
     # ── 4. Scatter for most-correlated pair (manual OLS line, no statsmodels) ─
     if len(num_cols) >= 2:
         corr2 = df[num_cols].corr(numeric_only=True).abs()
-        #np.fill_diagonal(corr2.values, 0)
+        # same CoW fix — no in-place write to a read-only .values array
         off_diag2 = ~np.eye(corr2.shape[0], dtype=bool)
         stacked2 = corr2.where(off_diag2).stack().dropna()
         if not stacked2.empty:
@@ -1729,7 +1803,13 @@ elif stage == "04 · Explore (EDA)":
                 )
                 with st.spinner("Thinking…"):
                     try:
-                        reply = call_llm(groq_client, model, ctx, max_tokens=700)
+                        # Send the last 3 exchanges (6 messages) as context so
+                        # follow-ups like "and the other column?" resolve. Capped
+                        # to keep token use bounded as the chat grows.
+                        reply = call_llm(
+                            groq_client, model, ctx, max_tokens=700,
+                            history=st.session_state["chat_history"][-6:],
+                        )
                         st.session_state["chat_history"] += [
                             {"role": "user",      "content": user_q},
                             {"role": "assistant", "content": reply},
