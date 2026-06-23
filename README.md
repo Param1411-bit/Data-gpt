@@ -47,7 +47,7 @@ Then open **http://localhost:8501** in your browser.
 ## Sidebar Options
 
 - **Upload**: CSV or Excel (.xlsx / .xls)
-- **Ollama host**: Default `http://localhost:11434`
+- **Ollama host**: Default 
 - **Model**: Name of any pulled Ollama model
 - **Cleaning options**: Applied live to all tabs
   - Remove duplicates
